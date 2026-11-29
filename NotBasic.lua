@@ -25,6 +25,47 @@ local NilTokens = {
     ["Null"] = true,
 }
 
+local typed_mt = {
+    __eq = function(a, b)
+        local va = type(a) == "table" and a.Value or a
+        local vb = type(b) == "table" and b.Value or b
+        return va == vb
+    end,
+    __lt = function(a, b)
+        local va = type(a) == "table" and a.Value or a
+        local vb = type(b) == "table" and b.Value or b
+        return va < vb
+    end,
+    __le = function(a, b)
+        local va = type(a) == "table" and a.Value or a
+        local vb = type(b) == "table" and b.Value or b
+        return va <= vb
+    end,
+    __add = function(a, b)
+        local va = type(a) == "table" and a.Value or a
+        local vb = type(b) == "table" and b.Value or b
+        return va + vb
+    end,
+    __sub = function(a, b)
+        local va = type(a) == "table" and a.Value or a
+        local vb = type(b) == "table" and b.Value or b
+        return va - vb
+    end,
+    __mul = function(a, b)
+        local va = type(a) == "table" and a.Value or a
+        local vb = type(b) == "table" and b.Value or b
+        return va * vb
+    end,
+    __div = function(a, b)
+        local va = type(a) == "table" and a.Value or a
+        local vb = type(b) == "table" and b.Value or b
+        return va / vb
+    end,
+    __tostring = function(a)
+        return tostring(a.Value)
+    end,
+}
+
 local function is_preproc_active()
     for _, frame in ipairs(PreprocStack) do
         if not frame.active then
@@ -136,6 +177,26 @@ local Language = {
         Arguments = 1,
         Callback = function(args)
             os.exit(args[1].Value)
+        end
+    },
+    ["Seed"] = {
+        Arguments = 1,
+        Callback = function(args)
+            math.randomseed(args[1].Value)
+        end
+    },
+    ["Time"] = {
+        Arguments = 0,
+        Callback = function(args)
+            return { Type = "float", Value = os.time() }
+        end
+    },
+    ["Date"] = {
+        Arguments = 1,
+        Callback = function(args)
+            local fmt = tostring(args[1].Value)
+            local date_str = os.date(fmt)
+            return { Type = "string", Value = date_str }
         end
     },
 
@@ -837,7 +898,11 @@ function ParseExpression(expr, env)
                         end
                     })
                 end
-                return var.Value
+                return setmetatable({
+                    Type = var.Type,
+                    Value = var.Value,
+                    __isTypedTable = true
+                }, typed_mt)
             end
             if Language[k] then
                 return function(...)
@@ -849,7 +914,7 @@ function ParseExpression(expr, env)
                     local res = RunCommand(k, wrapped)
                     if type(res) == "table" and res.Type ~= nil then
                         res.__isTypedTable = true
-                        return res
+                        return setmetatable(res, typed_mt)
                     end
                     return res
                 end
@@ -869,7 +934,7 @@ function ParseExpression(expr, env)
                 end
             end
             return env and env[k]
-        end
+        end,
     })
 
     local lua_expr = expr:gsub("'", '"'):gsub("!=", "~=")
