@@ -976,128 +976,155 @@ local function wrap_literals(src)
     return table.concat(out)
 end
 
-function ParseExpression(expr, env)
-    expr = expr:match("^%s*(.-)%s*$")
-
-    local mode, guard_src, rest_src = extract_guard(expr)
-    if mode then
-        local actual_val = ParseExpression(rest_src, env)
-        if mode == "type" then
-            local expected_type = normalize_type_name(guard_src)
-            if actual_val.Type ~= expected_type then
-                error(string.format(
-                    "Type guard failed for <<%s>>%s: expected type '%s', got '%s' (value: %s)",
-                    guard_src,
-                    rest_src,
-                    expected_type,
-                    actual_val.Type,
-                    format_value(actual_val)
-                ))
-            end
-            return actual_val
+local function escape_strings(src)
+    local out, inQuote = {}, false
+    for i = 1, #src do
+        local c = src:sub(i, i)
+        if c == "'" then
+            inQuote = not inQuote
+            table.insert(out, '"')
+        elseif inQuote and c == "\\" then
+            table.insert(out, "\\\\")
         else
-            local expected_val = wrap_raw(ParseValue(guard_src))
-            if not values_equal(actual_val, expected_val) then
-                error(string.format(
-                    "Guard failed for <%s>%s: expected %s (%s), got %s (%s)",
-                    guard_src,
-                    rest_src,
-                    format_value(expected_val),
-                    expected_val.Type,
-                    format_value(actual_val),
-                    actual_val.Type
-                ))
+            table.insert(out, c)
+        end
+    end
+    return table.concat(out)
+end
+
+local function trim(s) return s:match("^%s*(.-)%s*$") end
+
+local ExprEnv = {}      -- shared environment for every compiled expression
+local PlanCache = {}    -- expression source -> how to evaluate it
+
+ExprEnv.__NB_num  = function(n) return typed(numtype(n), n) end
+ExprEnv.__NB_str  = function(s) return typed("string", s) end
+ExprEnv.__NB_bool = function(b) return typed("bool", b) end
+
+local function resolve_name(k)
+    if NilTokens[k] then return nil end
+
+    local idx = FindVariable(k)
+    if idx then
+        local var = Variables[idx].Value
+        if var.Type == "array" then
+            return setmetatable({}, {
+                __index = function(_, arrIdx)
+                    if arrIdx == "Type" then return "array" end
+                    if arrIdx == "Value" then return var.Value end
+                    local item = var.Value[arrIdx]
+                    if item then return item.Value end
+                    return nil
+                end,
+                __len = function() return #var.Value end
+            })
+        end
+        return typed(var.Type, var.Value)
+    end
+
+    if Language[k] then
+        return function(...)
+            local count = select("#", ...)
+            local wrapped = {}
+            for i = 1, count do wrapped[i] = wrap_raw((select(i, ...))) end
+            local res = RunCommand(k, wrapped)
+            if type(res) == "table" and res.Type ~= nil then
+                res.__isTypedTable = true
+                return setmetatable(res, typed_mt)
             end
-            return actual_val
+            return res
         end
     end
 
-    if (expr:sub(1, 1) == "[") and (expr:sub(#expr, #expr) == "]") then
-        return ParseValue(expr)
+    if FindFunction(k) then
+        return function(...)
+            local count = select("#", ...)
+            local wrapped = {}
+            for i = 1, count do wrapped[i] = wrap_raw((select(i, ...))) end
+            local res = CallFunction(k, wrapped)
+            if type(res) == "table" and res.Type ~= nil then
+                return res.Value
+            end
+            return res
+        end
     end
 
+    return nil
+end
+
+setmetatable(ExprEnv, {
+    __index = function(_, k) return resolve_name(k) end
+})
+
+local function compile_plain(src)
+    local lua_expr = wrap_literals(escape_strings(src):gsub("!=", "~="))
+    local fn = loadstring("return " .. lua_expr)
+    if not fn then error("Bad expression: " .. src) end
+    setfenv(fn, ExprEnv)
+    return fn
+end
+
+local function classify(expr)
+    local mode, guard_src, rest_src = extract_guard(expr)
+    if mode then
+        return { kind = "guard", mode = mode, guard = guard_src, rest = rest_src }
+    end
+    if expr:sub(1, 1) == "[" and expr:sub(#expr, #expr) == "]" then
+        return { kind = "array" }
+    end
     local name, rhs = expr:match("^([%a_][%w_]*)%s*=%s*([^=].*)$")
     if name then
-        local res = ParseExpression(rhs, env)
+        return { kind = "assign", name = name, rhs = rhs }
+    end
+    return { kind = "plain" }
+end
+
+local function parse_guarded(mode, guard_src, rest_src)
+    local actual_val = ParseExpression(rest_src)
+    if mode == "type" then
+        local expected_type = normalize_type_name(guard_src)
+        if actual_val.Type ~= expected_type then
+            error(string.format(
+                "Type guard failed for <<%s>>%s: expected type '%s', got '%s' (value: %s)",
+                guard_src, rest_src, expected_type, actual_val.Type, format_value(actual_val)))
+        end
+        return actual_val
+    end
+    local expected_val = wrap_raw(ParseValue(guard_src))
+    if not values_equal(actual_val, expected_val) then
+        error(string.format(
+            "Guard failed for <%s>%s: expected %s (%s), got %s (%s)",
+            guard_src, rest_src, format_value(expected_val), expected_val.Type,
+            format_value(actual_val), actual_val.Type))
+    end
+    return actual_val
+end
+
+function ParseExpression(expr)
+    expr = trim(expr)
+
+    local plan = PlanCache[expr]
+    if not plan then
+        plan = classify(expr)
+        PlanCache[expr] = plan
+    end
+
+    if plan.kind == "guard" then
+        return parse_guarded(plan.mode, plan.guard, plan.rest)
+    elseif plan.kind == "array" then
+        return ParseValue(expr)
+    elseif plan.kind == "assign" then
+        local res = ParseExpression(plan.rhs)
         return {
             Type = "assignment",
-            Name = name,
+            Name = plan.name,
             Value = (res.Type == "assignment") and res.Value or res
         }
     end
 
-    local proxy_env = setmetatable({}, {
-        __index = function(_, k)
-            if NilTokens[k] then
-                return nil
-            end
+    if not plan.fn then plan.fn = compile_plain(expr) end
 
-            if k == "__NB_num"  then return function(n) return typed(numtype(n), n) end end
-            if k == "__NB_str"  then return function(s) return typed("string", s) end end
-            if k == "__NB_bool" then return function(b) return typed("bool", b) end end
-
-            local idx = FindVariable(k)
-            if idx then
-                local var = Variables[idx].Value
-                if var.Type == "array" then
-                    return setmetatable({}, {
-                        __index = function(_, arrIdx)
-                            if arrIdx == "Type" then return "array" end
-                            if arrIdx == "Value" then return var.Value end
-                            local item = var.Value[arrIdx]
-                            if item then return item.Value end
-                            return nil
-                        end,
-                        __len = function()
-                            return #var.Value
-                        end
-                    })
-                end
-                return setmetatable({
-                    Type = var.Type,
-                    Value = var.Value,
-                    __isTypedTable = true
-                }, typed_mt)
-            end
-            if Language[k] then
-                return function(...)
-                    local count = select("#", ...)
-                    local wrapped = {}
-                    for i = 1, count do
-                        wrapped[i] = wrap_raw(select(i, ...))
-                    end
-                    local res = RunCommand(k, wrapped)
-                    if type(res) == "table" and res.Type ~= nil then
-                        res.__isTypedTable = true
-                        return setmetatable(res, typed_mt)
-                    end
-                    return res
-                end
-            end
-            if FindFunction(k) then
-                return function(...)
-                    local count = select("#", ...)
-                    local wrapped = {}
-                    for i = 1, count do
-                        wrapped[i] = wrap_raw(select(i, ...))
-                    end
-                    local res = CallFunction(k, wrapped)
-                    if type(res) == "table" and res.Type ~= nil then
-                        return res.Value
-                    end
-                    return res
-                end
-            end
-            return env and env[k]
-        end,
-    })
-
-    local lua_expr = wrap_literals(expr:gsub("'", '"'):gsub("!=", "~="))
-    local fn = loadstring("return " .. lua_expr)
-    if not fn then error("Bad expression: " .. expr) end
-    setfenv(fn, proxy_env)
-
-    local val = fn()
+    local val = plan.fn()
     if type(val) == "table" and val.__isTypedTable then
         val.__isTypedTable = nil
         return val
@@ -1143,8 +1170,8 @@ function CallFunction(name, args)
     end
 
     local retVal = nil
-    for _, bodyLine in ipairs(Function.Body) do
-        local ret = ParseLine(bodyLine)
+    for _, step in ipairs(Function.Body) do
+        local ret = step()
         if type(ret) == "table" and ret.__isReturn then
             retVal = ret.Value
             break
@@ -1161,55 +1188,6 @@ function CallFunction(name, args)
     end
 
     return retVal
-end
-
-function RunWhile(block)
-    local cond = ParseExpression(block.Condition)
-    while ParseExpression(block.Condition).Value == true do
-        for _, bodyLine in ipairs(block.Body) do
-            local ret = ParseLine(bodyLine)
-            if type(ret) == "table" and ret.__isReturn then
-                return ret
-            end
-        end
-    end
-end
-
-function RunFor(block)
-    local startVal = ParseExpression(block.StartExpr).Value
-    local endVal   = ParseExpression(block.EndExpr).Value
-    local stepVal  = block.StepExpr and ParseExpression(block.StepExpr).Value or 1
-
-    if stepVal == 0 then error("For loop Step cannot be 0") end
-
-    local i = startVal
-    while (stepVal > 0 and i <= endVal) or (stepVal < 0 and i >= endVal) do
-        local t = (i % 1 == 0) and "int" or "float"
-        SetVariable(block.VarName, { Type = t, Value = i })
-
-        for _, bodyLine in ipairs(block.Body) do
-            local ret = ParseLine(bodyLine)
-            if type(ret) == "table" and ret.__isReturn then
-                return ret
-            end
-        end
-
-        i = i + stepVal
-    end
-end
-
-function RunIf(block)
-    for _, branch in ipairs(block.Branches) do
-        if branch.Condition == nil or ParseExpression(branch.Condition).Value == true then
-            for _, bodyLine in ipairs(branch.Body) do
-                local ret = ParseLine(bodyLine)
-                if type(ret) == "table" and ret.__isReturn then
-                    return ret
-                end
-            end
-            return
-        end
-    end
 end
 
 local function append_to_block(block, line)
@@ -1249,6 +1227,255 @@ local function strip_comments(line)
     end
 
     return table.concat(out)
+end
+
+local compile_body
+
+local function trim_line(s) return s:match("^%s*(.-)%s*$") end
+
+local function split_args(s)
+    if not s or s:match("^%s*$") then return {} end
+    local parts, current = {}, ""
+    local parenDepth, bracketDepth, inQuote = 0, 0, false
+    for i = 1, #s do
+        local c = s:sub(i, i)
+        if c == "'" then
+            inQuote = not inQuote
+            current = current .. c
+        elseif not inQuote and c == "(" then
+            parenDepth = parenDepth + 1; current = current .. c
+        elseif not inQuote and c == ")" then
+            parenDepth = parenDepth - 1; current = current .. c
+        elseif not inQuote and c == "[" then
+            bracketDepth = bracketDepth + 1; current = current .. c
+        elseif not inQuote and c == "]" then
+            bracketDepth = bracketDepth - 1; current = current .. c
+        elseif not inQuote and parenDepth == 0 and bracketDepth == 0 and c == "," then
+            table.insert(parts, trim_line(current))
+            current = ""
+        else
+            current = current .. c
+        end
+    end
+    if current:match("%S") then table.insert(parts, trim_line(current)) end
+    return parts
+end
+
+-- Returns a function that yields a fresh typed value each call.
+local function compile_value(v)
+    v = trim_line(v)
+
+    if v == "" or v == "nil" or NilTokens[v] then
+        return function() return { Type = "nil", Value = nil } end
+    end
+    if v:sub(1, 1) == "[" and v:sub(#v, #v) == "]" then
+        return function() return ParseValue(v) end
+    end
+    if v:sub(1, 1) == "'" and v:sub(#v, #v) == "'" then
+        local s = v:sub(2, #v - 1)
+        return function() return { Type = "string", Value = s } end
+    end
+    if util.isIntOnly(v) then
+        local n = tonumber(v)
+        return function() return { Type = "int", Value = n } end
+    end
+    if util.isFloatOnly(v) then
+        local n = tonumber(v)
+        return function() return { Type = "float", Value = n } end
+    end
+    if util.isBoolean(v) then
+        local b = util.toBoolean(v)
+        return function() return { Type = "bool", Value = b } end
+    end
+    if v:match("^[%a_][%w_]*$") then
+        -- variables are looked up at run time, never at compile time
+        return function()
+            local idx = FindVariable(v)
+            if idx then return Variables[idx].Value end
+            return ParseExpression(v)
+        end
+    end
+    return function() return ParseExpression(v) end
+end
+
+local function compile_args(raw)
+    local getters = {}
+    for i, part in ipairs(split_args(raw)) do
+        getters[i] = compile_value(part)
+    end
+    return function()
+        local args = {}
+        for i, g in ipairs(getters) do args[i] = g() end
+        return args
+    end
+end
+
+local function compile_statement(line)
+    if line:sub(1, 1) == "<" then
+        return function() return ParseLine(line) end
+    end
+
+    local BySpace = util.split(line, " ")
+    local Command = BySpace[1]
+    local ArgumentsString = table.concat(BySpace, " ", 2)
+
+    if Command == "Return" then
+        local getValue = compile_value(ArgumentsString)
+        return function() return { __isReturn = true, Value = getValue() } end
+    end
+
+    local funcName, rawArgs = line:match("^%s*([%a_][%w_]*)%s*%((.*)%)%s*$")
+    if funcName and line:match("^%s*[%a_][%w_]*%s*%b()$") then
+        local getArgs = compile_args(rawArgs)
+        if Language[funcName] then
+            return function() return RunCommand(funcName, getArgs()) end
+        end
+        return function() return CallFunction(funcName, getArgs()) end
+    end
+
+    if Language[Command] then
+        local getArgs = compile_args(ArgumentsString)
+        return function() return RunCommand(Command, getArgs()) end
+    end
+
+    if Command == "Variable" then
+        return function()
+            local expr = ParseExpression(ArgumentsString)
+            if expr.Type == "assignment" then SetVariable(expr.Name, expr.Value) end
+        end
+    end
+
+    if line:match("^%s*([%a_][%w_]*)%s*%b[]%s*=[^=]") then
+        -- array element writes are rare, so they use the original path
+        return function() return ParseLine(line) end
+    end
+
+    if line:match("^%s*[%a_][%w_]*%s*=[^=]") then
+        return function()
+            local expr = ParseExpression(line)
+            if expr.Type == "assignment" then SetVariable(expr.Name, expr.Value) end
+        end
+    end
+
+    return function() end
+end
+
+local function header(line)
+    return line:match("^(%a+)%s*(.-)%s*$")
+end
+
+local function parse_for(s)
+    local var, startE, endE, stepE = s:match("^([%a_][%w_]*)%s*=%s*(.-)%s+To%s+(.-)%s+Step%s+(.+)$")
+    if not var then
+        var, startE, endE = s:match("^([%a_][%w_]*)%s*=%s*(.-)%s+To%s+(.+)$")
+    end
+    if not var then error("Invalid For syntax: " .. s) end
+    return var, startE, endE, stepE
+end
+
+local function run_steps(steps)
+    for _, step in ipairs(steps) do
+        local ret = step()
+        if type(ret) == "table" and ret.__isReturn then return ret end
+    end
+end
+
+local function make_while(cond, body)
+    return function()
+        while ParseExpression(cond).Value == true do
+            local ret = run_steps(body)
+            if ret then return ret end
+        end
+    end
+end
+
+local function make_for(var, startE, endE, stepE, body)
+    return function()
+        local i = ParseExpression(startE).Value
+        local endVal = ParseExpression(endE).Value
+        local stepVal = stepE and ParseExpression(stepE).Value or 1
+        if stepVal == 0 then error("For loop Step cannot be 0") end
+        while (stepVal > 0 and i <= endVal) or (stepVal < 0 and i >= endVal) do
+            local t = (i % 1 == 0) and "int" or "float"
+            SetVariable(var, { Type = t, Value = i })
+            local ret = run_steps(body)
+            if ret then return ret end
+            i = i + stepVal
+        end
+    end
+end
+
+local function make_if(branches)
+    return function()
+        for _, br in ipairs(branches) do
+            if br.cond == nil or ParseExpression(br.cond).Value == true then
+                return run_steps(br.body)
+            end
+        end
+    end
+end
+
+-- Walks a list of body lines, compiling nested blocks as it goes.
+-- Stops at any keyword in `stops` and returns that index.
+compile_body = function(lines, i, stops)
+    local steps = {}
+    while i <= #lines do
+        local line = lines[i]
+        local kw, rest = header(line)
+
+        if kw and stops[kw] then
+            return steps, i
+        end
+
+        if kw == "While" then
+            local body, j = compile_body(lines, i + 1, { End = true })
+            table.insert(steps, make_while(rest, body))
+            i = j + 1
+
+        elseif kw == "For" then
+            local var, s, e, st = parse_for(rest)
+            local body, j = compile_body(lines, i + 1, { End = true })
+            table.insert(steps, make_for(var, s, e, st, body))
+            i = j + 1
+
+        elseif kw == "If" then
+            local branches = {}
+            local cond = rest
+            local j = i
+            while true do
+                local body, k = compile_body(lines, j + 1, { ElseIf = true, Else = true, End = true })
+                if k > #lines then error("Missing End for If") end
+                table.insert(branches, { cond = cond, body = body })
+                local k_kw, k_rest = header(lines[k])
+                j = k
+                if k_kw == "End" then break end
+                cond = (k_kw == "ElseIf") and k_rest or nil
+            end
+            table.insert(steps, make_if(branches))
+            i = j + 1
+
+        else
+            table.insert(steps, compile_statement(line))
+            i = i + 1
+        end
+    end
+    return steps, i
+end
+
+-- Compiles a finished top-level block into a runnable closure.
+local function compile_block(block)
+    if block.Type == "While" then
+        return make_while(block.Condition, (compile_body(block.Body, 1, {})))
+    elseif block.Type == "For" then
+        return make_for(block.VarName, block.StartExpr, block.EndExpr,
+                        block.StepExpr, (compile_body(block.Body, 1, {})))
+    elseif block.Type == "If" then
+        local branches = {}
+        for idx, br in ipairs(block.Branches) do
+            branches[idx] = { cond = br.Condition, body = (compile_body(br.Body, 1, {})) }
+        end
+        return make_if(branches)
+    end
 end
 
 function ParseLine(line)
@@ -1412,13 +1639,13 @@ function ParseLine(line)
                 append_to_block(parent, "End")
             else
                 if finished.Type == "Function" then
-                    table.insert(Functions, { Name = finished.Name, Params = finished.Params, Body = finished.Body })
-                elseif finished.Type == "While" then
-                    return RunWhile(finished)
-                elseif finished.Type == "For" then
-                    return RunFor(finished)
-                elseif finished.Type == "If" then
-                    return RunIf(finished)
+                    table.insert(Functions, {
+                        Name = finished.Name,
+                        Params = finished.Params,
+                        Body = (compile_body(finished.Body, 1, {}))
+                    })
+                elseif finished.Type == "While" or finished.Type == "For" or finished.Type == "If" then
+                    return compile_block(finished)()
                 end
             end
             return
@@ -1540,7 +1767,7 @@ return {
         SetVariable(name, valTable)
     end,
     setFunction = function(name, params, body)
-        table.insert(Functions, { Name = name, Params = params, Body = body })
+        table.insert(Functions, { Name = name, Params = params, Body = (compile_body(body, 1, {})) })
     end,
     setLanguageFunction = function(name, argsCount, callback)
         Language[name] = { Arguments = argsCount, Callback = callback }
