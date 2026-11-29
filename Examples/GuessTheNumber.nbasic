@@ -1,0 +1,16 @@
+Print 'Guess the number game'
+
+Seed Time()
+Variable number = Random(1, 5)
+
+Print 'Guess the number from 1 to 5'
+For i = 1 To 3
+    Variable n = Input('Guess: ')
+    If Cast('int', n) == number
+        Print 'You win!'
+        Exit 0
+    Else
+        Print 'Wrong..'
+        Print Concat('', 3-i, ' Tries left')
+    End
+End

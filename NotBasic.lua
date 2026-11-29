@@ -1,10 +1,28 @@
 local util = require("./util")
 local ffi = require("ffi")
 
+local isWin = ffi.os == "Windows"
+
+if isWin then
+    ffi.cdef[[ void Sleep(unsigned long ms); ]]
+    ffi.cdef[[
+        int CreateDirectoryA(const char* lpPathName, void* lpSecurityAttributes);
+        int RemoveDirectoryA(const char* lpPathName);
+    ]]
+else
+    ffi.cdef[[ int usleep(unsigned int usec); ]]
+    ffi.cdef[[
+        int mkdir(const char* pathname, unsigned int mode);
+        int rmdir(const char* pathname);
+    ]]
+end
+
+
 local BlockStack = {}
 local Functions = {}
 local Variables = {}
 local IncludedFiles = {}
+local CallbackRefs = {}
 local CurrentDir = "."
 
 local PreprocStack = {}
@@ -25,46 +43,35 @@ local NilTokens = {
     ["Null"] = true,
 }
 
-local typed_mt = {
-    __eq = function(a, b)
-        local va = type(a) == "table" and a.Value or a
-        local vb = type(b) == "table" and b.Value or b
-        return va == vb
+local typed
+local typed_mt
+
+local function numtype(n)
+    return (n % 1 == 0) and "int" or "float"
+end
+
+local function unwrap(v)
+    if type(v) == "table" and v.Type ~= nil then return v.Value end
+    return v
+end
+
+typed_mt = {
+    __eq = function(a, b) return unwrap(a) == unwrap(b) end,
+    __lt = function(a, b) return unwrap(a) < unwrap(b) end,
+    __le = function(a, b) return unwrap(a) <= unwrap(b) end,
+    __add = function(a, b) local r = unwrap(a) + unwrap(b); return typed(numtype(r), r) end,
+    __sub = function(a, b) local r = unwrap(a) - unwrap(b); return typed(numtype(r), r) end,
+    __mul = function(a, b) local r = unwrap(a) * unwrap(b); return typed(numtype(r), r) end,
+    __div = function(a, b) local r = unwrap(a) / unwrap(b); return typed("float", r) end,
+    __concat = function(a, b)
+        return typed("string", tostring(unwrap(a)) .. tostring(unwrap(b)))
     end,
-    __lt = function(a, b)
-        local va = type(a) == "table" and a.Value or a
-        local vb = type(b) == "table" and b.Value or b
-        return va < vb
-    end,
-    __le = function(a, b)
-        local va = type(a) == "table" and a.Value or a
-        local vb = type(b) == "table" and b.Value or b
-        return va <= vb
-    end,
-    __add = function(a, b)
-        local va = type(a) == "table" and a.Value or a
-        local vb = type(b) == "table" and b.Value or b
-        return va + vb
-    end,
-    __sub = function(a, b)
-        local va = type(a) == "table" and a.Value or a
-        local vb = type(b) == "table" and b.Value or b
-        return va - vb
-    end,
-    __mul = function(a, b)
-        local va = type(a) == "table" and a.Value or a
-        local vb = type(b) == "table" and b.Value or b
-        return va * vb
-    end,
-    __div = function(a, b)
-        local va = type(a) == "table" and a.Value or a
-        local vb = type(b) == "table" and b.Value or b
-        return va / vb
-    end,
-    __tostring = function(a)
-        return tostring(a.Value)
-    end,
+    __tostring = function(a) return tostring(unwrap(a)) end,
 }
+
+typed = function(t, v)
+    return setmetatable({ Type = t, Value = v, __isTypedTable = true }, typed_mt)
+end
 
 local function is_preproc_active()
     for _, frame in ipairs(PreprocStack) do
@@ -173,6 +180,20 @@ local Language = {
             return { Type = "int", Value = res }
         end
     },
+    ["Clear"] = {
+        Arguments = 0,
+        Callback = function()
+            io.write("\27[2J\27[H")
+            io.flush()
+        end
+    },
+    ["Home"] = {
+        Arguments = 0,
+        Callback = function()
+            io.write("\27[H")
+            io.flush()
+        end
+    },
     ["Exit"] = {
         Arguments = 1,
         Callback = function(args)
@@ -194,9 +215,40 @@ local Language = {
     ["Date"] = {
         Arguments = 1,
         Callback = function(args)
-            local fmt = tostring(args[1].Value)
+            local fmt = tostring(args[1].Value) or "%c"
             local date_str = os.date(fmt)
             return { Type = "string", Value = date_str }
+        end
+    },
+    ["Sleep"] = {
+        Arguments = 1,
+        Callback = function(args)
+            local ms = tonumber(args[1].Value) or 0
+            if isWin then
+                ffi.C.Sleep(ms)
+            else
+                ffi.C.usleep(ms * 1000)
+            end
+        end
+    },
+    ["Test"] = {
+        Arguments = 2,
+        Callback = function(args)
+            local typetoexpect = tostring(args[1].Value)
+            local tocheck = tostring(args[2].Type)
+
+            return { Type = "bool", Value = typetoexpect == tocheck }
+        end
+    },
+
+    ["Error"] = {
+        Arguments = -1,
+        Callback = function(args)
+            local str = ""
+            for _, v in ipairs(args) do
+                str = str .. format_value(v) .. "    "
+            end
+            error(str)
         end
     },
 
@@ -262,6 +314,12 @@ local Language = {
                 table.insert(out, format_value(args[i]))
             end
             return { Type = "string", Value = table.concat(out, sep) }
+        end
+    },
+    ["Contact"] = {
+        Arguments = -1,
+        Callback = function(args)
+            return RunCommand("Concat", args)
         end
     },
     ["Split"] = {
@@ -491,6 +549,47 @@ local Language = {
             return { Type = "array", Value = entries }
         end
     },
+    ["CreateDir"] = {
+        Arguments = 1,
+        Callback = function(args)
+            local path = tostring(args[1].Value)
+            if isWin then
+                local ok = ffi.C.CreateDirectoryA(path, nil) ~= 0
+                if not ok then error("CreateDir failed for: " .. path) end
+            else
+                local ok = ffi.C.mkdir(path, tonumber("755", 8)) == 0
+                if not ok then error("CreateDir failed for: " .. path) end
+            end
+            return { Type = "bool", Value = true }
+        end
+    },
+    ["RemoveDir"] = {
+        Arguments = 1,
+        Callback = function(args)
+            local path = tostring(args[1].Value)
+            if isWin then
+                local ok = ffi.C.RemoveDirectoryA(path) ~= 0
+                if not ok then error("RemoveDir failed for: " .. path) end
+            else
+                local ok = ffi.C.rmdir(path) == 0
+                if not ok then error("RemoveDir failed for: " .. path) end
+            end
+            return { Type = "bool", Value = true }
+        end
+    },
+    ["IsDir"] = {
+        Arguments = 1,
+        Callback = function(args)
+            local path = tostring(args[1].Value)
+            local isWin = package.config:sub(1, 1) == "\\"
+            local cmd = isWin and ('if exist "' .. path .. '\\" (echo true) else (echo false)') or ('[ -d "' .. path .. '" ] && echo true || echo false')
+            local p = io.popen(cmd)
+            if not p then error("IsDir failed for: " .. path) end
+            local result = p:read("*l")
+            p:close()
+            return { Type = "bool", Value = result == "true" }
+        end
+    },
 
     ["FFIDef"] = {
         Arguments = 1,
@@ -571,6 +670,28 @@ local Language = {
         Arguments = 3,
         Callback = function(args)
             args[1].Value[args[2].Value] = args[3].Value
+        end
+    },
+    ["FFICallback"] = {
+        Arguments = 2,
+        Callback = function(args)
+            local ctype, fnName = tostring(args[1].Value), tostring(args[2].Value)
+            local cb = ffi.cast(ctype, function(...)
+                local vals = {...}
+                local nbArgs = {}
+                for i, v in ipairs(vals) do nbArgs[i] = wrap_raw(v) end
+                local r = CallFunction(fnName, nbArgs)
+                return type(r) == "table" and r.Value or 0
+            end)
+            table.insert(CallbackRefs, cb)  -- keep alive
+            return { Type = "cdata", Value = cb }
+        end
+    },
+    ["FFICast"] = {
+        Arguments = 2,
+        Callback = function(args)
+            local ctype = tostring(args[1].Value)
+            return { Type = "cdata", Value = ffi.cast(ctype, args[2].Value) }
         end
     },
 
@@ -826,6 +947,35 @@ local function eval_with_guard(raw, eval_fn)
     return actual_val
 end
 
+local function wrap_literals(src)
+    local out, i, len = {}, 1, #src
+    while i <= len do
+        local c = src:sub(i, i)
+        if c == '"' then
+            local j = i + 1
+            while j <= len and src:sub(j, j) ~= '"' do j = j + 1 end
+            table.insert(out, "__NB_str(" .. src:sub(i, j) .. ")")
+            i = j + 1
+        elseif c:match("%d") and not (i > 1 and src:sub(i - 1, i - 1):match("[%w_]")) then
+            local num = src:match("^%d+%.?%d*", i)
+            table.insert(out, "__NB_num(" .. num .. ")")
+            i = i + #num
+        elseif c:match("[%a_]") then
+            local word = src:match("^[%a_][%w_]*", i)
+            if word == "true" or word == "false" then
+                table.insert(out, "__NB_bool(" .. word .. ")")
+            else
+                table.insert(out, word)
+            end
+            i = i + #word
+        else
+            table.insert(out, c)
+            i = i + 1
+        end
+    end
+    return table.concat(out)
+end
+
 function ParseExpression(expr, env)
     expr = expr:match("^%s*(.-)%s*$")
 
@@ -882,6 +1032,10 @@ function ParseExpression(expr, env)
                 return nil
             end
 
+            if k == "__NB_num"  then return function(n) return typed(numtype(n), n) end end
+            if k == "__NB_str"  then return function(s) return typed("string", s) end end
+            if k == "__NB_bool" then return function(b) return typed("bool", b) end end
+
             local idx = FindVariable(k)
             if idx then
                 local var = Variables[idx].Value
@@ -891,7 +1045,8 @@ function ParseExpression(expr, env)
                             if arrIdx == "Type" then return "array" end
                             if arrIdx == "Value" then return var.Value end
                             local item = var.Value[arrIdx]
-                            return item and item.Value or nil
+                            if item then return item.Value end
+                            return nil
                         end,
                         __len = function()
                             return #var.Value
@@ -937,7 +1092,7 @@ function ParseExpression(expr, env)
         end,
     })
 
-    local lua_expr = expr:gsub("'", '"'):gsub("!=", "~=")
+    local lua_expr = wrap_literals(expr:gsub("'", '"'):gsub("!=", "~="))
     local fn = loadstring("return " .. lua_expr)
     if not fn then error("Bad expression: " .. expr) end
     setfenv(fn, proxy_env)

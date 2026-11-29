@@ -1,0 +1,89 @@
+FFIDef 'typedef void* HWND; typedef void* HINSTANCE; typedef void* HMENU; typedef void* HBRUSH; typedef void* HICON; typedef void* HCURSOR;'
+FFIDef 'typedef intptr_t LRESULT; typedef uintptr_t WPARAM; typedef intptr_t LPARAM;'
+FFIDef 'typedef LRESULT (__stdcall *WNDPROC)(HWND, unsigned int, WPARAM, LPARAM);'
+FFIDef 'typedef struct { HWND hwnd; unsigned int message; WPARAM wParam; LPARAM lParam; unsigned long time; struct { long x; long y; } pt; } MSG;'
+FFIDef 'typedef struct { unsigned int cbSize; unsigned int style; WNDPROC lpfnWndProc; int cbClsExtra; int cbWndExtra; HINSTANCE hInstance; HICON hIcon; HCURSOR hCursor; HBRUSH hbrBackground; const char* lpszMenuName; const char* lpszClassName; HICON hIconSm; } WNDCLASSEXA;'
+FFIDef 'typedef struct { unsigned long cbSize; unsigned long dwFlags; const char* lpSource; unsigned short wProcessorArchitecture; unsigned short wLangId; const char* lpAssemblyDirectory; const char* lpResourceName; const char* lpApplicationName; void* hModule; } ACTCTXA;'
+FFIDef 'void* CreateActCtxA(const ACTCTXA* ctx);'
+FFIDef 'int ActivateActCtx(void* ctx, uintptr_t* cookie);'
+FFIDef 'int DeactivateActCtx(unsigned long flags, uintptr_t cookie);'
+FFIDef 'void ReleaseActCtx(void* ctx);'
+FFIDef 'typedef struct { unsigned long dwSize; unsigned long dwICC; } INITCOMMONCONTROLSEX;'
+FFIDef 'int InitCommonControlsEx(const INITCOMMONCONTROLSEX* icc);'
+FFIDef 'void* GetStockObject(int i);'
+FFIDef 'intptr_t SendMessageA(HWND hwnd, unsigned int msg, void* wp, void* lp);'
+
+FFIDef 'HINSTANCE GetModuleHandleA(const char* name);'
+FFIDef 'unsigned short RegisterClassExA(const WNDCLASSEXA* wc);'
+FFIDef 'HWND CreateWindowExA(unsigned long ex, const char* cls, const char* title, unsigned long style, int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, void* param);'
+FFIDef 'LRESULT DefWindowProcA(HWND hwnd, unsigned int msg, WPARAM wp, LPARAM lp);'
+FFIDef 'int ShowWindow(HWND hwnd, int cmd);'
+FFIDef 'int GetMessageA(MSG* msg, HWND hwnd, unsigned int min, unsigned int max);'
+FFIDef 'int TranslateMessage(const MSG* msg);'
+FFIDef 'LRESULT DispatchMessageA(const MSG* msg);'
+FFIDef 'void PostQuitMessage(int code);'
+FFIDef 'int MessageBoxA(HWND hwnd, const char* text, const char* caption, unsigned int type);'
+
+Variable user32 = FFILoad('user32')
+Variable kernel32 = FFILoad('kernel32')
+Variable gdi32 = FFILoad('gdi32')
+
+Variable manifestPath = './Examples/comctl.manifest'
+Variable actctx = FFINew('ACTCTXA')
+FFISet(actctx, 'cbSize', 56)
+FFISet(actctx, 'lpSource', manifestPath)
+Variable hctx = FFICall(kernel32, 'CreateActCtxA', actctx)
+Variable cookie = FFINew('uintptr_t[1]')
+FFICall(kernel32, 'ActivateActCtx', hctx, cookie)
+
+Variable comctl = FFILoad('comctl32')
+Variable icc = FFINew('INITCOMMONCONTROLSEX')
+FFISet(icc, 'dwSize', 8)
+FFISet(icc, 'dwICC', 255)
+FFICall(comctl, 'InitCommonControlsEx', icc)
+
+Variable WM_COMMAND = 273
+Variable WM_DESTROY = 2
+Variable WS_OVERLAPPEDWINDOW = 13565952
+Variable WS_CHILD_VISIBLE = 1342177280
+Variable ButtonId = 1001
+
+Function WndProc(hwnd, msg, wp, lp)
+    If msg == WM_COMMAND and wp == ButtonId
+        FFICall(user32, 'MessageBoxA', hwnd, 'You clicked the button!', 'NotBasic', 0)
+        Return 0
+    ElseIf msg == WM_DESTROY
+        FFICall(user32, 'PostQuitMessage', 0)
+        Return 0
+    End
+    Return FFICall(user32, 'DefWindowProcA', hwnd, msg, wp, lp)
+End
+
+Variable hInst = FFICall(kernel32, 'GetModuleHandleA', nil)
+
+Variable wc = FFINew('WNDCLASSEXA')
+Variable cb = FFICallback('WNDPROC', 'WndProc')
+FFISet(wc, 'cbSize', 80)
+FFISet(wc, 'lpfnWndProc', cb)
+FFISet(wc, 'hInstance', hInst)
+FFISet(wc, 'hbrBackground', FFICast('HBRUSH', 16))
+FFISet(wc, 'lpszClassName', 'NotBasicWindow')
+FFICall(user32, 'RegisterClassExA', wc)
+
+Variable hwnd = FFICall(user32, 'CreateWindowExA', 0, 'NotBasicWindow', 'NotBasic Window', WS_OVERLAPPEDWINDOW, 100, 100, 400, 300, nil, nil, hInst, nil)
+FFICall(user32, 'ShowWindow', hwnd, 1)
+
+Variable btn = FFICall(user32, 'CreateWindowExA', 0, 'BUTTON', 'Show message', WS_CHILD_VISIBLE, 20, 20, 150, 30, hwnd, FFICast('HMENU', ButtonId), hInst, nil)
+
+Variable font = FFICall(gdi32, 'GetStockObject', 17)
+FFICall(user32, 'SendMessageA', btn, 48, font, FFICast('void*', 1))
+
+Variable mail = FFINew('MSG')
+Variable r = FFICall(user32, 'GetMessageA', mail, nil, 0, 0)
+While r > 0
+    FFICall(user32, 'TranslateMessage', mail)
+    FFICall(user32, 'DispatchMessageA', mail)
+    r = FFICall(user32, 'GetMessageA', mail, nil, 0, 0)
+End
+
+Print 'Window closed'
