@@ -1,0 +1,3 @@
+Variable a = 1
+Variable b = 2
+Print a+b
